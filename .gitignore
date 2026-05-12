@@ -1,0 +1,45 @@
+@"
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# PyCharm / JetBrains
+.idea/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Logs
+logs/
+*.log
+
+# Local configs
+.env
+.env.*
+configs/local.*
+
+# Datasets
+data/interim/
+data/processed/
+data/raw/landmarks/*/
+!data/raw/landmarks/manifest.csv
+
+# Model checkpoints and training outputs
+models/checkpoints/
+*.pt
+*.pth
+*.onnx
+
+# Temporary files
+tmp/
+temp/
+.cache/
+"@ | Set-Content -Encoding UTF8 .gitignore
