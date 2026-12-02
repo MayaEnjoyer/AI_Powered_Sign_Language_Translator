@@ -4,6 +4,7 @@ import argparse
 import csv
 import json
 import re
+import sys
 import time
 from pathlib import Path
 from typing import Iterable
@@ -11,6 +12,12 @@ from typing import Iterable
 import cv2
 import mediapipe as mp
 import numpy as np
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.core.labels import display_label
 
 
 HAND_CONNECTIONS: tuple[tuple[int, int], ...] = (
@@ -104,7 +111,8 @@ class LandmarkDatasetCollector:
         output_root: Path,
     ) -> None:
         self.label_id = validate_label_id(label_id)
-        self.display_name = display_name.strip() if display_name else self.label_id
+        raw_display_name = display_name.strip() if display_name else None
+        self.display_name = display_label(self.label_id, raw_display_name)
         self.model_path = model_path
         self.camera_index = camera_index
         self.frames_per_sample = frames_per_sample
@@ -462,8 +470,6 @@ class LandmarkDatasetCollector:
 
 
 def parse_args() -> argparse.Namespace:
-    project_root = Path(__file__).resolve().parents[1]
-
     parser = argparse.ArgumentParser(
         description="Collect hand-landmark sequences for isolated sign-language gestures."
     )
@@ -508,7 +514,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--output-root",
-        default=str(project_root / "data" / "raw" / "landmarks"),
+        default=str(PROJECT_ROOT / "data" / "raw" / "landmarks"),
         help="Root directory for collected landmark dataset",
     )
     return parser.parse_args()

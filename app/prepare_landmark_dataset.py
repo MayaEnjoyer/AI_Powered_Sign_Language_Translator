@@ -9,13 +9,13 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from sklearn.model_selection import train_test_split
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from src.core.labels import display_label
 from src.inference.landmarks import EXPECTED_FEATURE_DIM, normalize_sequence
 
 
@@ -49,7 +49,7 @@ def parse_args() -> argparse.Namespace:
         "--expected-frames",
         type=int,
         default=40,
-        help="Expected number of frames per sample",
+        help="Target number of frames per sample after temporal resampling",
     )
     parser.add_argument(
         "--min-detected-ratio",
@@ -112,10 +112,10 @@ def validate_sample(
     if frames.ndim != 2:
         return False, f"{source_path}: frames must be 2D, got shape={frames.shape}", 0.0
 
-    if frames.shape[0] != expected_frames:
+    if frames.shape[0] < 2:
         return (
             False,
-            f"{source_path}: expected {expected_frames} frames, got {frames.shape[0]}",
+            f"{source_path}: sequence is too short, got {frames.shape[0]} frames",
             0.0,
         )
 
@@ -130,7 +130,7 @@ def validate_sample(
         return False, f"{source_path}: frames contain NaN or Inf", 0.0
 
     detected_ratio = 0.0
-    if hands_per_frame is not None and len(hands_per_frame) == expected_frames:
+    if hands_per_frame is not None and len(hands_per_frame) == frames.shape[0]:
         detected_ratio = float(np.mean(hands_per_frame > 0))
     else:
         frame_has_any_hand = np.any(np.abs(frames) > 1e-8, axis=1)
@@ -144,6 +144,28 @@ def validate_sample(
         )
 
     return True, "ok", detected_ratio
+
+
+def resample_sequence(frames: np.ndarray, target_frames: int) -> np.ndarray:
+    if frames.ndim != 2:
+        raise ValueError(f"Expected 2D frames array, got shape={frames.shape}")
+
+    source_frames, feature_dim = frames.shape
+    if source_frames == target_frames:
+        return np.asarray(frames, dtype=np.float32)
+
+    source_positions = np.arange(source_frames, dtype=np.float32)
+    target_positions = np.linspace(0, source_frames - 1, num=target_frames, dtype=np.float32)
+
+    resampled = np.empty((target_frames, feature_dim), dtype=np.float32)
+    for feature_idx in range(feature_dim):
+        resampled[:, feature_idx] = np.interp(
+            target_positions,
+            source_positions,
+            frames[:, feature_idx],
+        )
+
+    return resampled
 
 
 def discover_samples(input_root: Path) -> list[Path]:
@@ -176,24 +198,41 @@ def stratified_split(
     val_size: float,
     random_state: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    indices = np.arange(len(y))
+    rng = np.random.default_rng(random_state)
 
-    train_idx, temp_idx, y_train, y_temp = train_test_split(
-        indices,
-        y,
-        test_size=(test_size + val_size),
-        stratify=y,
-        random_state=random_state,
-    )
+    train_idx: list[int] = []
+    val_idx: list[int] = []
+    test_idx: list[int] = []
 
-    relative_val_size = val_size / (test_size + val_size)
+    for class_index in np.unique(y):
+        class_indices = np.flatnonzero(y == class_index).astype(np.int64)
+        rng.shuffle(class_indices)
 
-    val_idx, test_idx = train_test_split(
-        temp_idx,
-        test_size=(test_size / (test_size + val_size)),
-        stratify=y_temp,
-        random_state=random_state,
-    )
+        num_samples = int(len(class_indices))
+        proposed_val = max(1, int(round(num_samples * val_size)))
+        proposed_test = max(1, int(round(num_samples * test_size)))
+
+        while proposed_val + proposed_test >= num_samples:
+            if proposed_val >= proposed_test and proposed_val > 1:
+                proposed_val -= 1
+            elif proposed_test > 1:
+                proposed_test -= 1
+            else:
+                break
+
+        if proposed_val + proposed_test >= num_samples:
+            raise ValueError(
+                f"Unable to allocate train/val/test for class_index={int(class_index)} "
+                f"with {num_samples} samples"
+            )
+
+        val_split = class_indices[:proposed_val]
+        test_split = class_indices[proposed_val:proposed_val + proposed_test]
+        train_split = class_indices[proposed_val + proposed_test:]
+
+        train_idx.extend(train_split.tolist())
+        val_idx.extend(val_split.tolist())
+        test_idx.extend(test_split.tolist())
 
     return (
         np.asarray(sorted(train_idx), dtype=np.int64),
@@ -253,7 +292,8 @@ def main() -> None:
 
             metadata = _read_metadata_json(npz)
             sample_id = str(metadata.get("sample_id", sample_path.stem))
-            display_name = str(metadata.get("display_name", label_id))
+            raw_display_name = str(metadata.get("display_name", "")).strip()
+            display_name = display_label(label_id, raw_display_name or None)
             display_name_by_label[label_id] = display_name
 
             is_valid, reason, detected_ratio = validate_sample(
@@ -274,7 +314,8 @@ def main() -> None:
                 print(f"[REJECT] {reason}")
                 continue
 
-            normalized_frames = normalize_sequence(frames)
+            resized_frames = resample_sequence(frames, args.expected_frames)
+            normalized_frames = normalize_sequence(resized_frames)
 
             X_list.append(normalized_frames)
             y_list.append(class_index)

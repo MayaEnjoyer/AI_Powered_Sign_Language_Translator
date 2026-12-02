@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 import time
 from collections import Counter, deque
 from pathlib import Path
@@ -14,6 +15,10 @@ import torch.nn as nn
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.core.labels import display_label
 
 HAND_CONNECTIONS: tuple[tuple[int, int], ...] = (
     (0, 1), (1, 2), (2, 3), (3, 4),
@@ -28,21 +33,6 @@ RIGHT_HAND_SLICE = slice(63, 126)
 LANDMARKS_PER_HAND = 21
 COORDS_PER_LANDMARK = 3
 EXPECTED_FEATURE_DIM = 126
-
-UKRAINIAN_LABELS = {
-    "bud_laska": "bud_laska",
-    "dopomoga": "dopomoga",
-    "dyakuyu": "dyakuyu",
-    "lyubov": "lyubov",
-    "mama": "mama",
-    "ni": "ni",
-    "privit": "privit",
-    "tak": "tak",
-    "tato": "tato",
-    "ty": "ty",
-    "vibach": "vibach",
-    "ya": "ya",
-}
 
 PROFILE_STAGE_NAMES = (
     "read_ms",
@@ -406,7 +396,9 @@ class RealtimeSignRecognizer:
         return inverse
 
     def _pretty_name(self, label_id: str) -> str:
-        return UKRAINIAN_LABELS.get(label_id, label_id)
+        meta = self.label_map.get(label_id, {})
+        fallback = str(meta.get("display_name", "")).strip() or None
+        return display_label(label_id, fallback)
 
     def _sync_device(self) -> None:
         if self.sync_cuda_timing and self.device.type == "cuda":

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from collections import Counter, deque
 from dataclasses import dataclass
 
@@ -9,6 +10,29 @@ class StableDecision:
     label_id: str
     confidence: float
     changed: bool
+
+
+@dataclass(frozen=True)
+class CommitDecision:
+    label_id: str
+    repetitions: int
+    ready: bool
+
+
+def required_observation_frames(
+    window_size: int,
+    min_frames: int,
+    min_ratio: float,
+) -> int:
+    if window_size < 1:
+        raise ValueError("window_size must be >= 1")
+    if min_frames < 1:
+        raise ValueError("min_frames must be >= 1")
+    if not (0.0 < min_ratio <= 1.0):
+        raise ValueError("min_ratio must be within (0.0, 1.0]")
+
+    ratio_frames = int(math.ceil(window_size * min_ratio))
+    return min(window_size, max(min_frames, ratio_frames))
 
 
 class StableDecisionFilter:
@@ -65,4 +89,35 @@ class StableDecisionFilter:
             label_id=self.label_id,
             confidence=self.confidence,
             changed=self.label_id != "" and self.label_id != previous_label,
+        )
+
+
+class StableCommitTracker:
+    def __init__(self, min_consecutive: int) -> None:
+        if min_consecutive < 1:
+            raise ValueError("min_consecutive must be >= 1")
+
+        self.min_consecutive = min_consecutive
+        self.label_id = ""
+        self.repetitions = 0
+
+    def clear(self) -> None:
+        self.label_id = ""
+        self.repetitions = 0
+
+    def update(self, label_id: str) -> CommitDecision | None:
+        if not label_id:
+            self.clear()
+            return None
+
+        if label_id == self.label_id:
+            self.repetitions += 1
+        else:
+            self.label_id = label_id
+            self.repetitions = 1
+
+        return CommitDecision(
+            label_id=self.label_id,
+            repetitions=self.repetitions,
+            ready=self.repetitions >= self.min_consecutive,
         )

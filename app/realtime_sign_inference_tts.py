@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import queue
+import sys
 import threading
 import time
 import uuid
@@ -21,6 +22,10 @@ from PIL import Image, ImageDraw, ImageFont
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.core.labels import display_label
 
 HAND_CONNECTIONS: tuple[tuple[int, int], ...] = (
     (0, 1), (1, 2), (2, 3), (3, 4),
@@ -35,21 +40,6 @@ RIGHT_HAND_SLICE = slice(63, 126)
 LANDMARKS_PER_HAND = 21
 COORDS_PER_LANDMARK = 3
 EXPECTED_FEATURE_DIM = 126
-
-UKRAINIAN_LABELS = {
-    "bud_laska": "Будь ласка",
-    "dopomoga": "Допомога",
-    "dyakuyu": "Дякую",
-    "lyubov": "Любов",
-    "mama": "Мама",
-    "ni": "Ні",
-    "privit": "Привіт",
-    "tak": "Так",
-    "tato": "Тато",
-    "ty": "Ти",
-    "vibach": "Вибач",
-    "ya": "Я",
-}
 
 FONT_CANDIDATES = [
     PROJECT_ROOT / "assets" / "fonts" / "segoeui.ttf",
@@ -576,7 +566,9 @@ class RealtimeSignRecognizer:
         return inverse
 
     def _pretty_name(self, label_id: str) -> str:
-        return UKRAINIAN_LABELS.get(label_id, label_id)
+        meta = self.label_map.get(label_id, {})
+        fallback = str(meta.get("display_name", "")).strip() or None
+        return display_label(label_id, fallback)
 
     def _speech_text(self, label_id: str) -> str:
         return self._pretty_name(label_id)

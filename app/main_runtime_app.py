@@ -45,17 +45,25 @@ from src.inference.landmarks import (
     build_feature_vector_from_mediapipe_result,
     normalize_frame,
 )
-from src.inference.stabilizer import StableDecisionFilter
+from src.inference.stabilizer import (
+    StableCommitTracker,
+    StableDecisionFilter,
+    required_observation_frames,
+)
 from src.models.landmark_gru import LandmarkGRUClassifier
 
-LOWLAT_CHECKPOINT = (
-    PROJECT_ROOT
-    / "models"
-    / "checkpoints"
-    / "landmark_gru_lowlat_20260401_125829"
-    / "best_model.pt"
-)
 DEFAULT_MEDIAPIPE_MODEL = PROJECT_ROOT / "models" / "mediapipe" / "hand_landmarker.task"
+
+PROFILE_LABELS = {
+    "max_speed": "Rýchlosť",
+    "balanced": "Vyvážený",
+    "more_stable": "Stabilita",
+}
+VERBOSITY_LABELS = {
+    "minimal": "Minimum",
+    "normal": "Štandard",
+    "debug": "Rozšírené",
+}
 
 FONT_CANDIDATES = [
     PROJECT_ROOT / "assets" / "fonts" / "segoeui.ttf",
@@ -83,6 +91,10 @@ class RuntimeProfile:
     stable_min_votes: int
     no_hand_reset_frames: int
     same_label_emit_cooldown: float
+    min_prediction_buffer_ratio: float
+    min_visible_commit_ratio: float
+    stable_commit_consecutive: int
+    release_commit_frames: int
 
 
 @dataclass
@@ -155,11 +167,8 @@ def resolve_checkpoint_path(user_value: str | None) -> Path:
     if user_value:
         path = Path(user_value)
         if not path.exists():
-            raise FileNotFoundError(f"Checkpoint not found: {path}")
+            raise FileNotFoundError(f"Súbor modelu sa nenašiel: {path}")
         return path
-
-    if LOWLAT_CHECKPOINT.exists():
-        return LOWLAT_CHECKPOINT
 
     candidates = sorted(
         (PROJECT_ROOT / "models" / "checkpoints").glob("*/best_model.pt"),
@@ -167,7 +176,7 @@ def resolve_checkpoint_path(user_value: str | None) -> Path:
         reverse=True,
     )
     if not candidates:
-        raise FileNotFoundError("Could not find any best_model.pt in models/checkpoints")
+        raise FileNotFoundError("V priečinku models/checkpoints sa nenašiel súbor best_model.pt")
     return candidates[0]
 
 
@@ -175,15 +184,15 @@ def resolve_model_path(user_value: str | None) -> Path:
     if user_value:
         path = Path(user_value)
         if not path.exists():
-            raise FileNotFoundError(f"MediaPipe model not found: {path}")
+            raise FileNotFoundError(f"Model MediaPipe sa nenašiel: {path}")
         return path
 
     if DEFAULT_MEDIAPIPE_MODEL.exists():
         return DEFAULT_MEDIAPIPE_MODEL
 
     raise FileNotFoundError(
-        "Could not find hand_landmarker.task in project.\n"
-        f"Expected: {DEFAULT_MEDIAPIPE_MODEL}"
+        "V projekte sa nenašiel súbor hand_landmarker.task.\n"
+        f"Očakávaná cesta: {DEFAULT_MEDIAPIPE_MODEL}"
     )
 
 
@@ -191,7 +200,7 @@ def resolve_font_path(user_value: str | None) -> Path | None:
     if user_value:
         path = Path(user_value)
         if not path.exists():
-            raise FileNotFoundError(f"Font not found: {path}")
+            raise FileNotFoundError(f"Písmo sa nenašlo: {path}")
         return path
 
     for candidate in FONT_CANDIDATES:
@@ -300,6 +309,7 @@ def draw_hand_landmarks(
     hand_landmarks: Any,
     handedness_label: str,
     handedness_score: float,
+    font_path: Path | None = None,
 ) -> None:
     h, w, _ = frame.shape
     points: list[tuple[int, int]] = []
@@ -318,16 +328,21 @@ def draw_hand_landmarks(
         cv2.circle(frame, (px, py), 4, (0, 255, 0), -1, cv2.LINE_AA)
 
     wrist_x, wrist_y = points[0]
-    cv2.putText(
-        frame,
-        f"{handedness_label} ({handedness_score:.2f})",
-        (wrist_x, max(30, wrist_y - 12)),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.7,
-        (50, 255, 50),
-        2,
-        cv2.LINE_AA,
-    )
+    hand_name = {"Left": "Ľavá", "Right": "Pravá"}.get(handedness_label, "Neznáma")
+    text = f"{hand_name} ({handedness_score:.2f})"
+    font = get_font(font_path or resolve_font_path(None), 20)
+    left, top, right, bottom = font.getbbox(text)
+    label_w, label_h = right - left + 4, bottom - top + 4
+    x = max(0, min(wrist_x, w - label_w))
+    y = max(0, min(wrist_y - label_h - 12, h - label_h))
+    # Render only the label region so Slovak diacritics do not require a full-frame copy.
+    region = frame[y:min(h, y + label_h), x:min(w, x + label_w)]
+    if region.size:
+        label_image = Image.fromarray(cv2.cvtColor(region, cv2.COLOR_BGR2RGB))
+        draw = ImageDraw.Draw(label_image)
+        draw.text((2 - left, 2 - top), text, font=font, fill=(0, 0, 0))
+        draw.text((1 - left, 1 - top), text, font=font, fill=(50, 255, 50))
+        region[:] = cv2.cvtColor(np.asarray(label_image), cv2.COLOR_RGB2BGR)
 
 
 def wrap_text_by_pixel_width(
@@ -421,7 +436,7 @@ class SpeechWorker:
     def __init__(
         self,
         enabled: bool = True,
-        voice: str = "uk-UA-PolinaNeural",
+        voice: str = "sk-SK-ViktoriaNeural",
         rate: str = "-10%",
         volume: str = "+0%",
         pitch: str = "+0Hz",
@@ -459,7 +474,7 @@ class SpeechWorker:
                 self.pygame_ready = True
             except Exception as exc:
                 self.pygame_ready = False
-                print(f"[WARN] Failed to initialize pygame audio: {exc}")
+                print(f"[UPOZORNENIE] Nepodarilo sa inicializovať zvuk pygame: {exc}")
                 return
 
         self.thread = threading.Thread(target=self._worker_loop, daemon=True)
@@ -523,7 +538,7 @@ class SpeechWorker:
                 asyncio.run(self._generate_audio(item, audio_path))
                 self._play_file(audio_path)
             except Exception as exc:
-                print(f"[WARN] Edge TTS playback failed: {exc}")
+                print(f"[UPOZORNENIE] Prehrávanie hlasového výstupu Edge TTS zlyhalo: {exc}")
             finally:
                 try:
                     if audio_path.exists():
@@ -670,7 +685,7 @@ class UnifiedRealtimeApp:
         min_frames_before_predict: int = 8,
         enable_tts: bool = True,
         tts_cooldown_seconds: float = 1.5,
-        tts_voice: str = "uk-UA-PolinaNeural",
+        tts_voice: str = "sk-SK-ViktoriaNeural",
         tts_rate: str = "-10%",
         tts_volume: str = "+0%",
         tts_pitch: str = "+0Hz",
@@ -689,6 +704,7 @@ class UnifiedRealtimeApp:
         self.display_width = max(1280, display_width)
         self.display_height = max(720, display_height)
         self.panel_verbosity = panel_verbosity
+        self.initial_panel_verbosity = panel_verbosity
 
         self.device = self._resolve_device(device)
         if self.device.type == "cpu":
@@ -696,6 +712,9 @@ class UnifiedRealtimeApp:
         self.checkpoint = torch.load(self.checkpoint_path, map_location=self.device)
 
         self.training_sequence_length = int(self.checkpoint["sequence_length"])
+        self.source_sequence_length = int(
+            self.checkpoint.get("source_sequence_length", self.training_sequence_length)
+        )
         self.input_size = int(self.checkpoint["input_size"])
         self.num_classes = int(self.checkpoint["num_classes"])
         self.hidden_size = int(self.checkpoint["hidden_size"])
@@ -737,14 +756,16 @@ class UnifiedRealtimeApp:
         self.profiles = self._build_profiles()
         self.profile_order = ["max_speed", "balanced", "more_stable"]
         if profile_name not in self.profiles:
-            raise ValueError(f"Unknown profile: {profile_name}")
+            raise ValueError(f"Neznámy profil: {profile_name}")
         self.profile = self.profiles[profile_name]
+        self.initial_profile_name = self.profile.name
 
         self.modes = self._build_modes()
         self.mode_order = ["voice_only", "voice_and_subtitles", "subtitles_only"]
         if mode_name not in self.modes:
-            raise ValueError(f"Unknown mode: {mode_name}")
+            raise ValueError(f"Neznámy režim: {mode_name}")
         self.mode = self.modes[mode_name]
+        self.initial_mode_name = self.mode.name
 
         self.normalized_feature_buffer: deque[np.ndarray] = deque(
             maxlen=self.working_sequence_length
@@ -755,10 +776,14 @@ class UnifiedRealtimeApp:
             min_votes=self.profile.stable_min_votes,
             confidence_threshold=self.profile.confidence_threshold,
         )
+        self.commit_tracker = StableCommitTracker(
+            min_consecutive=self.profile.stable_commit_consecutive,
+        )
 
         self.smoothed_probs: np.ndarray | None = None
         self.last_infer_frame_index = -10_000
         self.no_hand_streak = 0
+        self.gesture_observed_frames = 0
 
         self.current_best_label = ""
         self.current_best_conf = 0.0
@@ -769,13 +794,15 @@ class UnifiedRealtimeApp:
 
         self.last_committed_label = ""
         self.last_committed_time = 0.0
+        self.current_gesture_committed = False
 
         self.loop_times_ms: deque[float] = deque(maxlen=120)
 
-        self.status_message = "Покажіть жест"
+        self.status_message = "Ukážte posunok"
         self.status_until = 0.0
 
-        self.tts_enabled = enable_tts
+        self.tts_enabled = bool(enable_tts)
+        self.initial_tts_enabled = self.tts_enabled
 
         self.live_subtitle_text = ""
         self.live_subtitle_until = 0.0
@@ -783,7 +810,7 @@ class UnifiedRealtimeApp:
         self._ui_hit_zones: list[tuple[str, tuple[int, int, int, int]]] = []
 
         self.speech_worker = SpeechWorker(
-            enabled=enable_tts,
+            enabled=self.tts_enabled,
             voice=tts_voice,
             rate=tts_rate,
             volume=tts_volume,
@@ -795,8 +822,8 @@ class UnifiedRealtimeApp:
             enabled=False,
             checkpoint_path=self.checkpoint_path,
             model_path=self.model_path,
-            initial_profile=self.profile.name,
-            initial_mode=self.mode.name,
+            initial_profile=self.initial_profile_name,
+            initial_mode=self.initial_mode_name,
             device=str(self.device),
             working_sequence_length=self.working_sequence_length,
             min_frames_before_predict=self.min_frames_before_predict,
@@ -817,6 +844,10 @@ class UnifiedRealtimeApp:
                 stable_min_votes=2,
                 no_hand_reset_frames=5,
                 same_label_emit_cooldown=0.70,
+                min_prediction_buffer_ratio=0.67,
+                min_visible_commit_ratio=0.84,
+                stable_commit_consecutive=2,
+                release_commit_frames=2,
             ),
             "balanced": RuntimeProfile(
                 name="balanced",
@@ -831,6 +862,10 @@ class UnifiedRealtimeApp:
                 stable_min_votes=2,
                 no_hand_reset_frames=6,
                 same_label_emit_cooldown=0.85,
+                min_prediction_buffer_ratio=0.67,
+                min_visible_commit_ratio=1.00,
+                stable_commit_consecutive=2,
+                release_commit_frames=3,
             ),
             "more_stable": RuntimeProfile(
                 name="more_stable",
@@ -845,6 +880,10 @@ class UnifiedRealtimeApp:
                 stable_min_votes=3,
                 no_hand_reset_frames=8,
                 same_label_emit_cooldown=1.00,
+                min_prediction_buffer_ratio=0.84,
+                min_visible_commit_ratio=1.00,
+                stable_commit_consecutive=3,
+                release_commit_frames=4,
             ),
         }
 
@@ -852,19 +891,19 @@ class UnifiedRealtimeApp:
         return {
             "voice_only": RuntimeMode(
                 name="voice_only",
-                title="Озвучка жестів",
+                title="Hlasový výstup posunkov",
                 auto_speak_word=True,
                 show_subtitles=False,
             ),
             "voice_and_subtitles": RuntimeMode(
                 name="voice_and_subtitles",
-                title="Озвучка + субтитри",
+                title="Hlas + titulky",
                 auto_speak_word=True,
                 show_subtitles=True,
             ),
             "subtitles_only": RuntimeMode(
                 name="subtitles_only",
-                title="Тільки субтитри",
+                title="Iba titulky",
                 auto_speak_word=False,
                 show_subtitles=True,
             ),
@@ -879,9 +918,9 @@ class UnifiedRealtimeApp:
             return torch.device("cpu")
         if normalized == "cuda":
             if not torch.cuda.is_available():
-                raise RuntimeError("CUDA device requested, but CUDA is not available.")
+                raise RuntimeError("Požadované zariadenie CUDA nie je dostupné.")
             return torch.device("cuda")
-        raise ValueError("device must be one of: auto, cpu, cuda")
+        raise ValueError("Parameter device musí byť: auto, cpu alebo cuda")
 
     @staticmethod
     def _backend_candidates(backend_name: str) -> list[tuple[str, int | None]]:
@@ -903,7 +942,7 @@ class UnifiedRealtimeApp:
         }
 
         if backend_name not in mapping:
-            raise ValueError("camera_backend must be one of: auto, any, msmf, dshow")
+            raise ValueError("Parameter camera_backend musí byť: auto, any, msmf alebo dshow")
 
         return mapping[backend_name]
 
@@ -939,7 +978,23 @@ class UnifiedRealtimeApp:
         return inverse
 
     def _pretty_name(self, label_id: str) -> str:
-        return display_label(label_id)
+        meta = self.label_map.get(label_id, {})
+        fallback = str(meta.get("display_name", "")).strip() or None
+        return display_label(label_id, fallback, language="sk")
+
+    def _required_prediction_frames(self) -> int:
+        return required_observation_frames(
+            window_size=self.working_sequence_length,
+            min_frames=self.min_frames_before_predict,
+            min_ratio=self.profile.min_prediction_buffer_ratio,
+        )
+
+    def _required_visible_commit_frames(self) -> int:
+        return required_observation_frames(
+            window_size=self.working_sequence_length,
+            min_frames=self._required_prediction_frames(),
+            min_ratio=self.profile.min_visible_commit_ratio,
+        )
 
     def _tts_ready(self) -> bool:
         return self.tts_enabled and self.speech_worker.pygame_ready
@@ -948,6 +1003,7 @@ class UnifiedRealtimeApp:
         self.normalized_feature_buffer.clear()
         self.hands_buffer.clear()
         self.decision_filter.clear()
+        self.commit_tracker.clear()
         self.smoothed_probs = None
         self.current_best_label = ""
         self.current_best_conf = 0.0
@@ -956,8 +1012,10 @@ class UnifiedRealtimeApp:
         self.last_stable_conf = 0.0
         self.last_committed_label = ""
         self.last_committed_time = 0.0
+        self.current_gesture_committed = False
         self.last_infer_frame_index = -10_000
         self.no_hand_streak = 0
+        self.gesture_observed_frames = 0
         self.live_subtitle_text = ""
         self.live_subtitle_until = 0.0
 
@@ -984,18 +1042,18 @@ class UnifiedRealtimeApp:
 
     def _switch_mode(self, mode_name: str) -> None:
         if mode_name not in self.modes:
-            raise ValueError(f"Unknown mode: {mode_name}")
+            raise ValueError(f"Neznámy režim: {mode_name}")
         if mode_name == self.mode.name:
             return
         self.mode = self.modes[mode_name]
         self.live_subtitle_text = ""
         self.live_subtitle_until = 0.0
-        self._set_status(f"Режим: {self.mode.title}")
+        self._set_status(f"Režim: {self.mode.title}")
         self._log_event("mode_changed", new_mode=self.mode.name)
 
     def _set_profile(self, profile_name: str) -> None:
         if profile_name not in self.profiles:
-            raise ValueError(f"Unknown profile: {profile_name}")
+            raise ValueError(f"Neznámy profil: {profile_name}")
         if profile_name == self.profile.name:
             return
         self.profile = self.profiles[profile_name]
@@ -1004,8 +1062,11 @@ class UnifiedRealtimeApp:
             min_votes=self.profile.stable_min_votes,
             confidence_threshold=self.profile.confidence_threshold,
         )
-        self._set_status(f"Профіль: {self.profile.name}")
-        self._log_event("profile_changed", profile=self.profile.name)
+        self.commit_tracker = StableCommitTracker(
+            min_consecutive=self.profile.stable_commit_consecutive,
+        )
+        self._set_status(f"Profil: {PROFILE_LABELS[self.profile.name]}")
+        self._log_event("profile_changed")
 
     def _cycle_profile(self) -> None:
         current_index = self.profile_order.index(self.profile.name)
@@ -1015,11 +1076,11 @@ class UnifiedRealtimeApp:
     def _set_panel_verbosity(self, verbosity: str) -> None:
         allowed = {"minimal", "normal", "debug"}
         if verbosity not in allowed:
-            raise ValueError(f"Unsupported panel verbosity: {verbosity}")
+            raise ValueError(f"Nepodporovaná úroveň podrobností: {verbosity}")
         if verbosity == self.panel_verbosity:
             return
         self.panel_verbosity = verbosity
-        self._set_status(f"Деталі: {self.panel_verbosity}")
+        self._set_status(f"Podrobnosti: {VERBOSITY_LABELS[self.panel_verbosity]}")
 
     def _cycle_panel_verbosity(self) -> None:
         order = ["minimal", "normal", "debug"]
@@ -1032,11 +1093,18 @@ class UnifiedRealtimeApp:
             return
         self.tts_enabled = enabled
         self.speech_worker.set_enabled(self.tts_enabled)
-        self._set_status(f"TTS: {'ON' if self.tts_enabled else 'OFF'}")
+        self._set_status(f"Hlasový výstup: {'zapnutý' if self.tts_enabled else 'vypnutý'}")
         self._log_event("tts_toggled", enabled=self.tts_enabled)
 
     def _toggle_tts(self) -> None:
         self._set_tts_enabled(not self.tts_enabled)
+
+    def _reset_session(self) -> None:
+        self._set_profile(self.initial_profile_name)
+        self._switch_mode(self.initial_mode_name)
+        self._set_panel_verbosity(self.initial_panel_verbosity)
+        self._set_tts_enabled(self.initial_tts_enabled)
+        self._clear_runtime_state()
 
     def _build_feature_vector(self, result: Any) -> tuple[np.ndarray, int]:
         return build_feature_vector_from_mediapipe_result(result)
@@ -1078,7 +1146,41 @@ class UnifiedRealtimeApp:
 
         self.last_stable_label = decision.label_id
         self.last_stable_conf = decision.confidence
-        return decision.changed
+        commit_decision = self.commit_tracker.update(decision.label_id)
+        return bool(
+            not self.current_gesture_committed
+            and commit_decision
+            and commit_decision.ready
+            and self.gesture_observed_frames >= self._required_visible_commit_frames()
+        )
+
+    def _maybe_commit_on_release(self) -> bool:
+        if self.current_gesture_committed or not self.last_stable_label:
+            return False
+        if self.no_hand_streak < self.profile.release_commit_frames:
+            return False
+        if self.gesture_observed_frames < self._required_prediction_frames():
+            return False
+
+        self._commit_stable_label()
+        self._clear_runtime_state()
+        return True
+
+    def _handle_no_hand_frame(self) -> bool:
+        self.no_hand_streak += 1
+
+        if self.current_gesture_committed and self.no_hand_streak >= self.profile.release_commit_frames:
+            self._clear_runtime_state()
+            return True
+
+        if self._maybe_commit_on_release():
+            return True
+
+        if self.no_hand_streak >= self.profile.no_hand_reset_frames:
+            self._clear_runtime_state()
+            return True
+
+        return False
 
     def _should_commit_label(self, label_id: str) -> bool:
         now = time.monotonic()
@@ -1086,16 +1188,17 @@ class UnifiedRealtimeApp:
             return True
         return (now - self.last_committed_time) >= self.profile.same_label_emit_cooldown
 
-    def _commit_stable_label(self) -> None:
-        if not self.last_stable_label:
-            return
+    def _commit_stable_label(self) -> bool:
+        if not self.last_stable_label or self.current_gesture_committed:
+            return False
 
         if not self._should_commit_label(self.last_stable_label):
-            return
+            return False
 
         word = self._pretty_name(self.last_stable_label)
         self.last_committed_label = self.last_stable_label
         self.last_committed_time = time.monotonic()
+        self.current_gesture_committed = True
 
         if self.mode.auto_speak_word and self._tts_ready():
             self.speech_worker.speak(word)
@@ -1110,6 +1213,7 @@ class UnifiedRealtimeApp:
             auto_spoken=bool(self.mode.auto_speak_word and self._tts_ready()),
             subtitle_shown=bool(self.mode.show_subtitles),
         )
+        return True
 
     def _current_subtitle_text(self) -> str:
         if not self.mode.show_subtitles:
@@ -1135,7 +1239,7 @@ class UnifiedRealtimeApp:
         avg_loop_ms = float(sum(self.loop_times_ms) / len(self.loop_times_ms)) if self.loop_times_ms else 0.0
         proc_fps_avg = 1000.0 / avg_loop_ms if avg_loop_ms > 1e-6 else 0.0
         first_predict_latency_sec = (
-            self.min_frames_before_predict / proc_fps_avg if proc_fps_avg > 1e-6 else 0.0
+            self._required_prediction_frames() / proc_fps_avg if proc_fps_avg > 1e-6 else 0.0
         )
 
         margin = 24
@@ -1220,16 +1324,19 @@ class UnifiedRealtimeApp:
             hit_zones.append((action, (x1, y1, x2, y2)))
 
         mode_labels = {
-            "voice_only": "Озвучка",
-            "voice_and_subtitles": "Озвучка + субтитри",
-            "subtitles_only": "Субтитри",
+            "voice_only": "Hlas",
+            "voice_and_subtitles": "Hlas + titulky",
+            "subtitles_only": "Titulky",
         }
         current_label = self._pretty_name(self.current_best_label) if self.current_best_label else ""
         if not current_label:
-            if len(self.normalized_feature_buffer) < self.min_frames_before_predict:
-                current_label = f"Кадри {len(self.normalized_feature_buffer)}/{self.min_frames_before_predict}"
+            required_frames = self._required_prediction_frames()
+            if len(self.normalized_feature_buffer) < required_frames:
+                current_label = f"Snímky {len(self.normalized_feature_buffer)}/{required_frames}"
+            elif self.gesture_observed_frames < self._required_visible_commit_frames():
+                current_label = "Dokončite posunok"
             else:
-                current_label = "Очікую жест"
+                current_label = "Čakám na posunok"
 
         stable_label = self._pretty_name(self.last_stable_label) if self.last_stable_label else "—"
         confidence_good = self.current_best_conf >= self.profile.confidence_threshold
@@ -1240,8 +1347,8 @@ class UnifiedRealtimeApp:
         white = (246, 248, 251)
 
         cv2.circle(canvas, (margin + 18, 34), 7, (191, 212, 45), -1, cv2.LINE_AA)
-        add_text("Жестовий перекладач", margin + 36, 18, 22, white)
-        add_text("AI realtime", margin + 36, 43, 13, muted)
+        add_text("Prekladač posunkov", margin + 36, 18, 22, white)
+        add_text("AI v reálnom čase", margin + 36, 43, 13, muted)
 
         chip_y = 18
         chip_x = margin + 330
@@ -1284,7 +1391,7 @@ class UnifiedRealtimeApp:
             -1,
             cv2.LINE_AA,
         )
-        add_text("LIVE", status_x + 34, 24, 14, white)
+        add_text("NAŽIVO", status_x + 34, 24, 14, white)
         add_text(f"{proc_fps_avg:.1f} FPS", status_x + 98, 24, 14, soft)
         add_text(f"{self.last_inference_ms:.1f} ms", status_x + 182, 24, 14, soft)
 
@@ -1304,9 +1411,9 @@ class UnifiedRealtimeApp:
                 0.86,
             )
             cv2.rectangle(canvas, (hud_x, hud_y), (hud_x + hud_w, hud_y + 3), accent_bgr, -1)
-            add_text("Поточний жест", hud_x + 18, hud_y + 20, 14, muted)
+            add_text("Aktuálny posunok", hud_x + 18, hud_y + 20, 14, muted)
             add_text(short_text(current_label, 20), hud_x + 18, hud_y + 48, 30, accent_rgb)
-            add_text(f"Впевненість {self.current_best_conf:.0%}", hud_x + 18, hud_y + 88, 14, soft)
+            add_text(f"Istota {self.current_best_conf:.0%}", hud_x + 18, hud_y + 88, 14, soft)
             draw_progress_bar_bgr(
                 canvas,
                 hud_x + 18,
@@ -1316,13 +1423,13 @@ class UnifiedRealtimeApp:
                 self.current_best_conf,
                 accent_bgr,
             )
-            add_text("Стабільно", hud_x + 18, hud_y + 138, 14, muted)
+            add_text("Stabilne", hud_x + 18, hud_y + 138, 14, muted)
             add_text(short_text(stable_label, 22), hud_x + 105, hud_y + 138, 16, (125, 211, 252))
-            hand_status = "руки в кадрі" if num_detected_hands else "руки не знайдено"
+            hand_status = "ruky v zábere" if num_detected_hands else "ruky sa nenašli"
             add_text(f"{hand_status} · {last_detected_ratio:.0%}", hud_x + 18, hud_y + 166, 14, soft)
             if self.panel_verbosity == "debug":
                 add_text(
-                    f"window {len(self.normalized_feature_buffer)}/{self.working_sequence_length} · first ~{first_predict_latency_sec:.2f}s",
+                    f"okno {len(self.normalized_feature_buffer)}/{self.working_sequence_length} · prvý odhad ~{first_predict_latency_sec:.2f} s",
                     hud_x + 18,
                     hud_y + 202,
                     12,
@@ -1344,17 +1451,17 @@ class UnifiedRealtimeApp:
             (16, 19, 23),
             0.96,
         )
-        add_text("Стан", margin + 18, footer_y + 10, 13, muted)
+        add_text("Stav", margin + 18, footer_y + 10, 13, muted)
         add_text(short_text(self.status_message, 34), margin + 70, footer_y + 10, 15, (253, 224, 71))
-        tts_label = "TTS ON" if self.tts_enabled else "TTS OFF"
-        add_text(f"Профіль: {self.profile.name}", margin + 18, footer_y + 30, 12, muted)
-        add_text(f"{tts_label}", margin + 150, footer_y + 30, 12, muted)
+        tts_label = "Hlas zapnutý" if self.tts_enabled else "Hlas vypnutý"
+        add_text(f"Profil: {PROFILE_LABELS[self.profile.name]}", margin + 18, footer_y + 30, 12, muted)
+        add_text(f"{tts_label}", margin + 210, footer_y + 30, 12, muted)
 
         controls = [
-            ("toggle_tts", "Звук", 76),
-            ("cycle_profile", "Профіль", 104),
-            ("cycle_details", "Деталі", 88),
-            ("reset_runtime", "Скинути", 96),
+            ("toggle_tts", "Zvuk", 76),
+            ("cycle_profile", "Profil", 104),
+            ("cycle_details", "Podrobnosti", 112),
+            ("reset_runtime", "Obnoviť", 96),
         ]
         control_gap = 10
         controls_w = sum(item[2] for item in controls) + control_gap * (len(controls) - 1)
@@ -1416,8 +1523,8 @@ class UnifiedRealtimeApp:
             return True
 
         if action == "reset_runtime":
-            self._clear_runtime_state()
-            self._set_status("Runtime state reset")
+            self._reset_session()
+            self._set_status("Relácia bola vymazaná a pôvodné nastavenia obnovené")
             self._log_event("runtime_state_reset")
             return True
 
@@ -1464,7 +1571,7 @@ class UnifiedRealtimeApp:
 
         cap, backend_name = self._open_camera_with_fallback()
         if not cap.isOpened():
-            raise RuntimeError(f"Unable to open camera with index {self.camera_index}")
+            raise RuntimeError(f"Nepodarilo sa otvoriť kameru s indexom {self.camera_index}")
 
         if self.camera_fourcc:
             fourcc_value = cv2.VideoWriter_fourcc(*self.camera_fourcc)
@@ -1486,7 +1593,7 @@ class UnifiedRealtimeApp:
         actual_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         actual_fps_reported = float(cap.get(cv2.CAP_PROP_FPS))
 
-        window_name = "USL Main Runtime App"
+        window_name = "Prekladač posunkov"
         cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
         cv2.resizeWindow(window_name, self.display_width, self.display_height)
         cv2.setMouseCallback(window_name, self._handle_mouse_event)
@@ -1496,31 +1603,34 @@ class UnifiedRealtimeApp:
         last_detected_ratio = 0.0
 
         print("=" * 100)
-        print("Unified realtime runtime app")
+        print("Prekladač posunkov v reálnom čase")
         print("=" * 100)
-        print(f"Checkpoint              : {self.checkpoint_path}")
-        print(f"MediaPipe model         : {self.model_path}")
-        print(f"Font path               : {self.font_path}")
-        print(f"Device                  : {self.device}")
-        print(f"Camera backend          : {backend_name}")
-        print(f"Training seq length     : {self.training_sequence_length}")
-        print(f"Working seq length      : {self.working_sequence_length}")
-        print(f"Min frames to predict   : {self.min_frames_before_predict}")
-        print(f"Profile                 : {self.profile.name}")
-        print(f"Mode                    : {self.mode.name}")
-        print(f"Process resolution      : {self.profile.process_width}x{self.profile.process_height}")
-        print(f"Display canvas          : {self.display_width}x{self.display_height}")
-        print(f"TTS enabled             : {self.tts_enabled}")
+        print(f"Súbor modelu            : {self.checkpoint_path}")
+        print(f"Model MediaPipe         : {self.model_path}")
+        print(f"Cesta k písmu           : {self.font_path}")
+        print(f"Zariadenie              : {self.device}")
+        print(f"Rozhranie kamery        : {backend_name}")
+        print(f"Dĺžka tréningovej sekv.  : {self.training_sequence_length}")
+        print(f"Dĺžka zdrojovej sekv.    : {self.source_sequence_length}")
+        print(f"Dĺžka pracovnej sekv.    : {self.working_sequence_length}")
+        print(f"Min. snímok na odhad    : {self._required_prediction_frames()}")
+        print(f"Min. snímok na potvrdenie: {self._required_visible_commit_frames()}")
+        print(f"Snímky na uvoľnenie     : {self.profile.release_commit_frames}")
+        print(f"Profil                  : {PROFILE_LABELS[self.profile.name]}")
+        print(f"Režim                   : {self.mode.title}")
+        print(f"Rozlíšenie spracovania   : {self.profile.process_width}x{self.profile.process_height}")
+        print(f"Rozlíšenie zobrazenia    : {self.display_width}x{self.display_height}")
+        print(f"Hlasový výstup           : {'zapnutý' if self.tts_enabled else 'vypnutý'}")
         print("=" * 100)
-        print("Controls:")
-        print("  1 -> voice only")
-        print("  2 -> voice + subtitles")
-        print("  3 -> subtitles only")
-        print("  T -> toggle TTS")
-        print("  P -> cycle realtime profile")
-        print("  O -> cycle panel verbosity")
-        print("  R -> reset runtime state")
-        print("  Q / ESC -> quit")
+        print("Ovládanie:")
+        print("  1 -> iba hlasový výstup")
+        print("  2 -> hlas + titulky")
+        print("  3 -> iba titulky")
+        print("  T -> zapnúť/vypnúť hlasový výstup")
+        print("  P -> zmeniť profil spracovania")
+        print("  O -> zmeniť úroveň podrobností")
+        print("  R -> obnoviť reláciu")
+        print("  Q / ESC -> ukončiť")
         print("=" * 100)
 
         frame_reader = LatestFrameReader(cap)
@@ -1537,7 +1647,7 @@ class UnifiedRealtimeApp:
                         timeout_seconds=1.0,
                     )
                     if not ok or frame is None:
-                        print("[WARN] Failed to read a fresh frame from camera.")
+                        print("[UPOZORNENIE] Nepodarilo sa načítať novú snímku z kamery.")
                         break
 
                     frame_index += 1
@@ -1568,18 +1678,6 @@ class UnifiedRealtimeApp:
                     result = landmarker.detect_for_video(mp_image, timestamp_ms)
 
                     feature_vector, num_detected_hands = self._build_feature_vector(result)
-                    normalized_frame = normalize_frame(feature_vector)
-
-                    self.normalized_feature_buffer.append(normalized_frame)
-                    self.hands_buffer.append(num_detected_hands)
-
-                    if num_detected_hands > 0:
-                        self.no_hand_streak = 0
-                    else:
-                        self.no_hand_streak += 1
-                        if self.no_hand_streak >= self.profile.no_hand_reset_frames:
-                            self._clear_runtime_state()
-                            last_detected_ratio = 0.0
 
                     for idx, hand_landmarks in enumerate(result.hand_landmarks):
                         handedness_list = (
@@ -1600,9 +1698,22 @@ class UnifiedRealtimeApp:
                             hand_landmarks=hand_landmarks,
                             handedness_label=handedness_label,
                             handedness_score=handedness_score,
+                            font_path=self.font_path,
                         )
 
-                    can_predict = len(self.normalized_feature_buffer) >= self.min_frames_before_predict
+                    normalized_frame = normalize_frame(feature_vector)
+
+                    self.normalized_feature_buffer.append(normalized_frame)
+                    self.hands_buffer.append(num_detected_hands)
+
+                    if num_detected_hands > 0:
+                        self.no_hand_streak = 0
+                        self.gesture_observed_frames += 1
+                    else:
+                        if self._handle_no_hand_frame():
+                            last_detected_ratio = 0.0
+
+                    can_predict = len(self.normalized_feature_buffer) >= self._required_prediction_frames()
                     if can_predict:
                         detected_ratio = float(np.mean(np.asarray(self.hands_buffer) > 0))
                         last_detected_ratio = detected_ratio
@@ -1618,12 +1729,12 @@ class UnifiedRealtimeApp:
                                 self.current_best_conf = best_conf
                                 self.current_top_predictions = top_predictions
 
-                                stable_changed = self._update_stable_decision(best_label_id, best_conf)
-                                if stable_changed:
+                                commit_ready = self._update_stable_decision(best_label_id, best_conf)
+                                if commit_ready:
                                     self._commit_stable_label()
 
                     if time.monotonic() > self.status_until:
-                        self.status_message = "Готово"
+                        self.status_message = "Pripravené"
 
                     display_frame = self._compose_display_canvas(
                         frame=frame,
@@ -1653,36 +1764,28 @@ class UnifiedRealtimeApp:
 
 class TkRuntimeShell:
     MODE_LABELS = {
-        "voice_only": "Озвучування",
-        "voice_and_subtitles": "Озвучування + субтитри",
-        "subtitles_only": "Субтитри",
+        "voice_only": "Hlasový výstup",
+        "voice_and_subtitles": "Hlas + titulky",
+        "subtitles_only": "Titulky",
     }
 
-    PROFILE_LABELS = {
-        "max_speed": "Швидкість",
-        "balanced": "Баланс",
-        "more_stable": "Стабільність",
-    }
-
-    DETAIL_LABELS = {
-        "minimal": "Мінімум",
-        "normal": "Стандарт",
-        "debug": "Розширено",
-    }
+    PROFILE_LABELS = PROFILE_LABELS
+    DETAIL_LABELS = VERBOSITY_LABELS
 
     THEME_LABELS = {
-        "light": "Світла",
-        "dark": "Темна",
+        "light": "Svetlá",
+        "dark": "Tmavá",
     }
 
     def __init__(self, runtime: UnifiedRealtimeApp) -> None:
         self.runtime = runtime
         self.theme_palettes = self._build_theme_palettes()
         self.theme_name = "light"
+        self._initial_theme_name = self.theme_name
         self.colors = self.theme_palettes[self.theme_name].copy()
 
         self.root = tk.Tk()
-        self.root.title("AI Powered Sign Language Translator")
+        self.root.title("Prekladač posunkov s umelou inteligenciou")
         initial_width = min(max(self.runtime.display_width, 1440), 1720)
         initial_height = min(max(self.runtime.display_height, 900), 980)
         self.root.geometry(f"{initial_width}x{initial_height}")
@@ -1711,6 +1814,7 @@ class TkRuntimeShell:
         self._last_dashboard_refresh_at = 0.0
         self._last_video_render_at = 0.0
         self._sidebar_scroll_active_until = 0.0
+        self._control_interaction_until = 0.0
 
         self._mode_buttons: dict[str, tk.Button] = {}
         self._profile_buttons: dict[str, tk.Button] = {}
@@ -1725,23 +1829,25 @@ class TkRuntimeShell:
         self.sidebar_inner: tk.Frame | None = None
         self._sidebar_window_id: int | None = None
         self._sidebar_sync_after_id: str | None = None
+        self._control_refresh_after_id: str | None = None
+        self._control_refresh_tail_after_id: str | None = None
 
-        self.status_var = tk.StringVar(value="Підготовка робочого середовища")
-        self.header_meta_var = tk.StringVar(value="PyTorch + MediaPipe · підготовка")
-        self.current_word_var = tk.StringVar(value="Очікування жесту")
-        self.current_conf_var = tk.StringVar(value="Впевненість 0%")
-        self.stable_word_var = tk.StringVar(value="Стабільний результат ще не визначено")
-        self.subtitle_var = tk.StringVar(value="Субтитри з'являться після стабільного розпізнавання")
-        self.subtitle_meta_var = tk.StringVar(value="Режим субтитрів активний")
-        self.video_meta_var = tk.StringVar(value="Камера готується")
-        self.session_state_var = tk.StringVar(value="Старт")
+        self.status_var = tk.StringVar(value="Príprava pracovného prostredia")
+        self.header_meta_var = tk.StringVar(value="PyTorch + MediaPipe · príprava")
+        self.current_word_var = tk.StringVar(value="Čakanie na posunok")
+        self.current_conf_var = tk.StringVar(value="Istota 0%")
+        self.stable_word_var = tk.StringVar(value="Stabilný výsledok zatiaľ nie je k dispozícii")
+        self.subtitle_var = tk.StringVar(value="Titulky sa zobrazia po stabilnom rozpoznaní")
+        self.subtitle_meta_var = tk.StringVar(value="Titulky sú zapnuté")
+        self.video_meta_var = tk.StringVar(value="Príprava kamery")
+        self.session_state_var = tk.StringVar(value="Spustenie")
         self.metric_vars = {
-            "hands": tk.StringVar(value="0 з 2"),
+            "hands": tk.StringVar(value="0 z 2"),
             "processing": tk.StringVar(value="0.0 FPS"),
             "latency": tk.StringVar(value="0.0 ms"),
             "profile": tk.StringVar(value=self.PROFILE_LABELS[self.runtime.profile.name]),
-            "voice": tk.StringVar(value="Увімкнено" if self.runtime.tts_enabled else "Вимкнено"),
-            "camera": tk.StringVar(value="очікування"),
+            "voice": tk.StringVar(value="Zapnuté" if self.runtime.tts_enabled else "Vypnuté"),
+            "camera": tk.StringVar(value="čakanie"),
             "device": tk.StringVar(value=str(self.runtime.device).upper()),
         }
         self.debug_var = tk.StringVar(value="")
@@ -1752,7 +1858,7 @@ class TkRuntimeShell:
         self._refresh_control_state()
         self._refresh_dashboard()
         self._fit_window_to_content()
-        self._render_placeholder("Підготовка камери")
+        self._render_placeholder("Príprava kamery")
 
     def _build_fonts(self) -> None:
         family = "Segoe UI"
@@ -1774,7 +1880,7 @@ class TkRuntimeShell:
     def _hex_to_rgb(color: str) -> tuple[int, int, int]:
         value = color.lstrip("#")
         if len(value) != 6:
-            raise ValueError(f"Unsupported color value: {color}")
+            raise ValueError(f"Nepodporovaná hodnota farby: {color}")
         return tuple(int(value[i:i + 2], 16) for i in (0, 2, 4))
 
     def _rgb(self, key: str) -> tuple[int, int, int]:
@@ -1844,13 +1950,13 @@ class TkRuntimeShell:
 
     def _set_theme(self, theme_name: str) -> None:
         if theme_name not in self.theme_palettes:
-            raise ValueError(f"Unknown theme: {theme_name}")
+            raise ValueError(f"Neznáma téma: {theme_name}")
         if theme_name == self.theme_name:
             return
         self.theme_name = theme_name
         self.colors = self.theme_palettes[theme_name].copy()
         self.theme_value_var.set(self.THEME_LABELS[theme_name])
-        self.runtime._set_status(f"Тема: {self.THEME_LABELS[theme_name]}")
+        self.runtime._set_status(f"Téma: {self.THEME_LABELS[theme_name]}")
         self._rebuild_layout()
 
     def _toggle_theme(self) -> None:
@@ -1869,7 +1975,7 @@ class TkRuntimeShell:
         if self._last_video_frame is not None:
             self._render_video_frame(self._last_video_frame)
         else:
-            self._render_placeholder("Підготовка камери")
+            self._render_placeholder("Príprava kamery")
 
     def _fit_window_to_content(self) -> None:
         self.root.update_idletasks()
@@ -2008,7 +2114,7 @@ class TkRuntimeShell:
         text: str,
         command: Any,
     ) -> tk.Button:
-        return tk.Button(
+        button = tk.Button(
             parent,
             text=text,
             command=command,
@@ -2022,6 +2128,8 @@ class TkRuntimeShell:
             highlightbackground=self.colors["border"],
             activeforeground=self.colors["white"],
         )
+        button.bind("<ButtonRelease-1>", self._on_control_button_release, add="+")
+        return button
 
     def _make_soft_button(
         self,
@@ -2029,7 +2137,7 @@ class TkRuntimeShell:
         text: str,
         command: Any,
     ) -> tk.Button:
-        return tk.Button(
+        button = tk.Button(
             parent,
             text=text,
             command=command,
@@ -2042,6 +2150,46 @@ class TkRuntimeShell:
             highlightthickness=1,
             highlightbackground=self.colors["border"],
         )
+        button.bind("<ButtonRelease-1>", self._on_control_button_release, add="+")
+        return button
+
+    def _on_control_button_release(self, _event: tk.Event | None = None) -> None:
+        self._schedule_control_ui_refresh()
+
+    def _schedule_control_ui_refresh(self) -> None:
+        if self._closed:
+            return
+
+        if self._control_refresh_after_id is not None:
+            try:
+                self.root.after_cancel(self._control_refresh_after_id)
+            except Exception:
+                pass
+            self._control_refresh_after_id = None
+
+        if self._control_refresh_tail_after_id is not None:
+            try:
+                self.root.after_cancel(self._control_refresh_tail_after_id)
+            except Exception:
+                pass
+            self._control_refresh_tail_after_id = None
+
+        self._control_refresh_after_id = self.root.after_idle(self._flush_control_ui_idle)
+        self._control_refresh_tail_after_id = self.root.after(90, self._flush_control_ui_tail)
+
+    def _flush_control_ui_idle(self) -> None:
+        self._control_refresh_after_id = None
+        self._refresh_control_ui_passive()
+
+    def _flush_control_ui_tail(self) -> None:
+        self._control_refresh_tail_after_id = None
+        self._refresh_control_ui_passive()
+
+    def _refresh_control_ui_passive(self) -> None:
+        if self._closed:
+            return
+        self._refresh_control_state()
+        self._refresh_dashboard()
 
     def _set_mode_button_style(self, button: tk.Button, active: bool) -> None:
         if active:
@@ -2061,19 +2209,21 @@ class TkRuntimeShell:
 
     def _set_soft_button_style(self, button: tk.Button, active: bool, tone: str = "accent") -> None:
         if tone == "success":
-            active_bg = self.colors["success_soft"]
-            active_fg = self.colors["success"]
+            active_bg = self.colors["success"]
+            active_fg = self.colors["white"]
             active_border = self.colors["success"]
+            active_pressed = self.colors["success"]
         else:
-            active_bg = self.colors["accent_soft"]
-            active_fg = self.colors["accent"]
+            active_bg = self.colors["accent"]
+            active_fg = self.colors["white"]
             active_border = self.colors["accent"]
+            active_pressed = self.colors["accent_dark"]
 
         if active:
             button.configure(
                 bg=active_bg,
                 fg=active_fg,
-                activebackground=active_bg,
+                activebackground=active_pressed,
                 activeforeground=active_fg,
                 highlightbackground=active_border,
             )
@@ -2114,14 +2264,14 @@ class TkRuntimeShell:
         brand.pack(side="left", padx=24, pady=20)
         tk.Label(
             brand,
-            text="AI Powered Sign Language Translator",
+            text="Prekladač posunkov s umelou inteligenciou",
             bg=self.colors["surface"],
             fg=self.colors["text"],
             font=self.fonts["title"],
         ).pack(anchor="w")
         tk.Label(
             brand,
-            text="Система автоматизованого перекладу жестів з використанням технологій штучного інтелекту",
+            text="Automatický preklad posunkov pomocou umelej inteligencie",
             bg=self.colors["surface"],
             fg=self.colors["muted"],
             font=self.fonts["subtitle"],
@@ -2134,14 +2284,14 @@ class TkRuntimeShell:
         theme_row.pack(anchor="e", pady=(0, 12))
         tk.Label(
             theme_row,
-            text="Тема інтерфейсу",
+            text="Téma rozhrania",
             bg=self.colors["surface"],
             fg=self.colors["muted"],
             font=self.fonts["section"],
         ).pack(side="left", padx=(0, 12))
         self.theme_light_label = tk.Label(
             theme_row,
-            text="Світла",
+            text="Svetlá",
             bg=self.colors["surface"],
             fg=self.colors["switch_label"],
             font=self.fonts["subtitle"],
@@ -2160,7 +2310,7 @@ class TkRuntimeShell:
         self.theme_switch_canvas.bind("<Button-1>", lambda event: self._toggle_theme())
         self.theme_dark_label = tk.Label(
             theme_row,
-            text="Темна",
+            text="Tmavá",
             bg=self.colors["surface"],
             fg=self.colors["switch_label"],
             font=self.fonts["subtitle"],
@@ -2170,7 +2320,7 @@ class TkRuntimeShell:
 
         tk.Label(
             header_right,
-            text="Режим роботи",
+            text="Pracovný režim",
             bg=self.colors["surface"],
             fg=self.colors["muted"],
             font=self.fonts["section"],
@@ -2214,7 +2364,7 @@ class TkRuntimeShell:
         video_header_left.grid(row=0, column=0, sticky="w")
         tk.Label(
             video_header_left,
-            text="Відеопотік",
+            text="Obraz z kamery",
             bg=self.colors["card"],
             fg=self.colors["text"],
             font=self.fonts["body_bold"],
@@ -2241,7 +2391,7 @@ class TkRuntimeShell:
         self.session_state_chip.pack(side="left", padx=(0, 8))
         self.live_chip = tk.Label(
             video_header_right,
-            text="LIVE",
+            text="NAŽIVO",
             bg=self.colors["success_soft"],
             fg=self.colors["success"],
             font=self.fonts["chip"],
@@ -2286,7 +2436,7 @@ class TkRuntimeShell:
         subtitle_header.pack(fill="x")
         tk.Label(
             subtitle_header,
-            text="Субтитри",
+            text="Titulky",
             bg=self.colors["video_shell"],
             fg=self.colors["muted_light"],
             font=self.fonts["section"],
@@ -2373,7 +2523,7 @@ class TkRuntimeShell:
         ).pack(side="left")
         tk.Label(
             footer,
-            text="1-3 режими  ·  T озвучування  ·  R скинути  ·  Esc вихід",
+            text="1–3 režimy  ·  T hlas  ·  R obnoviť  ·  Esc ukončiť",
             bg=self.colors["surface"],
             fg=self.colors["muted"],
             font=self.fonts["footer"],
@@ -2386,7 +2536,7 @@ class TkRuntimeShell:
         body.pack(fill="both", expand=True, padx=16, pady=16)
         tk.Label(
             body,
-            text="Поточне розпізнавання",
+            text="Aktuálne rozpoznávanie",
             bg=self.colors["card"],
             fg=self.colors["muted"],
             font=self.fonts["section"],
@@ -2413,7 +2563,7 @@ class TkRuntimeShell:
         self.confidence_bar.pack(fill="x", pady=(8, 12))
         tk.Label(
             body,
-            text="Стабільний результат",
+            text="Stabilný výsledok",
             bg=self.colors["card"],
             fg=self.colors["muted"],
             font=self.fonts["section"],
@@ -2434,20 +2584,20 @@ class TkRuntimeShell:
         body.pack(fill="both", expand=True, padx=16, pady=16)
         tk.Label(
             body,
-            text="Стан системи",
+            text="Stav systému",
             bg=self.colors["card"],
             fg=self.colors["muted"],
             font=self.fonts["section"],
         ).grid(row=0, column=0, sticky="w", columnspan=2)
 
         metrics = [
-            ("Руки в кадрі", "hands"),
-            ("Обробка", "processing"),
-            ("Інференс", "latency"),
-            ("Профіль", "profile"),
-            ("Озвучування", "voice"),
-            ("Камера", "camera"),
-            ("Пристрій", "device"),
+            ("Ruky v zábere", "hands"),
+            ("Spracovanie", "processing"),
+            ("Vyhodnotenie", "latency"),
+            ("Profil", "profile"),
+            ("Hlasový výstup", "voice"),
+            ("Kamera", "camera"),
+            ("Zariadenie", "device"),
         ]
         for row_index, (title, key) in enumerate(metrics, start=1):
             tk.Label(
@@ -2482,7 +2632,7 @@ class TkRuntimeShell:
         body.pack(fill="both", expand=True, padx=16, pady=16)
         tk.Label(
             body,
-            text="Топ-прогнози",
+            text="Najpravdepodobnejšie výsledky",
             bg=self.colors["card"],
             fg=self.colors["muted"],
             font=self.fonts["section"],
@@ -2491,7 +2641,7 @@ class TkRuntimeShell:
         for _ in range(3):
             row_frame = tk.Frame(body, bg=self.colors["card"])
             row_frame.pack(fill="x", pady=(10, 0))
-            label_var = tk.StringVar(value="Очікування")
+            label_var = tk.StringVar(value="Čakanie")
             conf_var = tk.StringVar(value="0%")
             tk.Label(
                 row_frame,
@@ -2524,18 +2674,18 @@ class TkRuntimeShell:
         body.pack(fill="both", expand=True, padx=16, pady=16)
         tk.Label(
             body,
-            text="Керування",
+            text="Ovládanie",
             bg=self.colors["card"],
             fg=self.colors["muted"],
             font=self.fonts["section"],
         ).pack(anchor="w")
 
-        self.tts_button = self._make_soft_button(body, "Озвучування", self._toggle_tts)
+        self.tts_button = self._make_soft_button(body, "Hlasový výstup", self._toggle_tts)
         self.tts_button.pack(fill="x", pady=(12, 0))
 
         tk.Label(
             body,
-            text="Профіль обробки",
+            text="Profil spracovania",
             bg=self.colors["card"],
             fg=self.colors["muted"],
             font=self.fonts["section"],
@@ -2553,7 +2703,7 @@ class TkRuntimeShell:
 
         tk.Label(
             body,
-            text="Рівень деталей",
+            text="Úroveň podrobností",
             bg=self.colors["card"],
             fg=self.colors["muted"],
             font=self.fonts["section"],
@@ -2570,7 +2720,7 @@ class TkRuntimeShell:
             button.pack(side="left", expand=True, fill="x", padx=(0, 8) if detail_name != detail_order[-1] else 0)
             self._detail_buttons[detail_name] = button
 
-        self.reset_button = self._make_soft_button(body, "Скинути сесію", self._reset_runtime)
+        self.reset_button = self._make_soft_button(body, "Obnoviť reláciu", self._reset_runtime)
         self.reset_button.pack(fill="x", pady=(16, 0))
 
     def _bind_shortcuts(self) -> None:
@@ -2592,66 +2742,73 @@ class TkRuntimeShell:
         self.root.bind_all("<Button-4>", self._on_global_mousewheel, add="+")
         self.root.bind_all("<Button-5>", self._on_global_mousewheel, add="+")
 
-    def _set_mode(self, mode_name: str) -> None:
-        self.runtime._switch_mode(mode_name)
+    def _flush_control_ui(self) -> None:
+        self._control_interaction_until = time.monotonic() + 0.08
         self._refresh_control_state()
         self._refresh_dashboard()
+        self.root.update_idletasks()
+        self._schedule_control_ui_refresh()
+
+    def _set_mode(self, mode_name: str) -> None:
+        self.runtime._switch_mode(mode_name)
+        self._flush_control_ui()
 
     def _set_profile(self, profile_name: str) -> None:
         self.runtime._set_profile(profile_name)
-        self._refresh_control_state()
-        self._refresh_dashboard()
+        self._flush_control_ui()
 
     def _cycle_profile(self) -> None:
         self.runtime._cycle_profile()
-        self._refresh_control_state()
-        self._refresh_dashboard()
+        self._flush_control_ui()
 
     def _set_details(self, verbosity: str) -> None:
         self.runtime._set_panel_verbosity(verbosity)
-        self._refresh_control_state()
-        self._refresh_dashboard()
+        self._flush_control_ui()
 
     def _cycle_details(self) -> None:
         self.runtime._cycle_panel_verbosity()
-        self._refresh_control_state()
-        self._refresh_dashboard()
+        self._flush_control_ui()
 
     def _toggle_tts(self) -> None:
         self.runtime._toggle_tts()
-        self._refresh_control_state()
-        self._refresh_dashboard()
+        self._flush_control_ui()
 
     def _reset_runtime(self) -> None:
-        self.runtime._clear_runtime_state()
-        self.runtime._set_status("Сесію очищено")
+        self.runtime._reset_session()
+        if self.theme_name != self._initial_theme_name:
+            self._set_theme(self._initial_theme_name)
+        self._last_detected_ratio = 0.0
+        self._last_num_detected_hands = 0
+        self.runtime._set_status("Relácia vymazaná a pôvodné nastavenia obnovené")
         self.runtime._log_event("runtime_state_reset")
-        self._refresh_control_state()
-        self._refresh_dashboard()
+        self._flush_control_ui()
 
     def _print_startup_banner(self) -> None:
         print("=" * 100)
-        print("Unified realtime runtime app")
+        print("Prekladač posunkov v reálnom čase")
         print("=" * 100)
-        print(f"Checkpoint              : {self.runtime.checkpoint_path}")
-        print(f"MediaPipe model         : {self.runtime.model_path}")
-        print(f"Font path               : {self.runtime.font_path}")
-        print(f"Device                  : {self.runtime.device}")
-        print(f"Camera backend          : {self._camera_backend_name}")
-        print(f"Training seq length     : {self.runtime.training_sequence_length}")
-        print(f"Working seq length      : {self.runtime.working_sequence_length}")
-        print(f"Min frames to predict   : {self.runtime.min_frames_before_predict}")
-        print(f"Profile                 : {self.runtime.profile.name}")
-        print(f"Mode                    : {self.runtime.mode.name}")
-        print(f"Process resolution      : {self.runtime.profile.process_width}x{self.runtime.profile.process_height}")
-        print(f"Display canvas          : {self.runtime.display_width}x{self.runtime.display_height}")
-        print(f"TTS enabled             : {self.runtime.tts_enabled}")
+        print(f"Uložený model           : {self.runtime.checkpoint_path}")
+        print(f"Model MediaPipe         : {self.runtime.model_path}")
+        print(f"Cesta k písmu           : {self.runtime.font_path}")
+        print(f"Zariadenie              : {self.runtime.device}")
+        print(f"Rozhranie kamery        : {self._camera_backend_name}")
+        print(f"Dĺžka tréningovej sekv. : {self.runtime.training_sequence_length}")
+        print(f"Dĺžka zdrojovej sekv.   : {self.runtime.source_sequence_length}")
+        print(f"Dĺžka pracovnej sekv.   : {self.runtime.working_sequence_length}")
+        print(f"Min. snímok na odhad    : {self.runtime._required_prediction_frames()}")
+        print(f"Min. snímok na potvrdenie: {self.runtime._required_visible_commit_frames()}")
+        print(f"Snímky na uvoľnenie     : {self.runtime.profile.release_commit_frames}")
+        print(f"Profil                  : {self.PROFILE_LABELS[self.runtime.profile.name]}")
+        print(f"Režim                   : {self.MODE_LABELS[self.runtime.mode.name]}")
+        print(f"Rozlíšenie spracovania  : {self.runtime.profile.process_width}x{self.runtime.profile.process_height}")
+        print(f"Rozlíšenie zobrazenia   : {self.runtime.display_width}x{self.runtime.display_height}")
+        print(f"Hlasový výstup zapnutý  : {'áno' if self.runtime.tts_enabled else 'nie'}")
         print("=" * 100)
 
     def _initialize_runtime(self) -> None:
         cap, backend_name = self.runtime._open_camera_with_fallback()
         if not cap.isOpened():
-            raise RuntimeError(f"Unable to open camera with index {self.runtime.camera_index}")
+            raise RuntimeError(f"Nepodarilo sa otvoriť kameru s indexom {self.runtime.camera_index}")
 
         if self.runtime.camera_fourcc:
             fourcc_value = cv2.VideoWriter_fourcc(*self.runtime.camera_fourcc)
@@ -2693,7 +2850,7 @@ class TkRuntimeShell:
         proc_fps = self._processing_fps()
         if proc_fps <= 1e-6:
             return 0.0
-        return self.runtime.min_frames_before_predict / proc_fps
+        return self.runtime._required_prediction_frames() / proc_fps
 
     def _sidebar_scroll_active(self, now: float | None = None) -> bool:
         if now is None:
@@ -2715,12 +2872,15 @@ class TkRuntimeShell:
     def _current_label_text(self) -> str:
         if self.runtime.current_best_label:
             return self.runtime._pretty_name(self.runtime.current_best_label)
-        if len(self.runtime.normalized_feature_buffer) < self.runtime.min_frames_before_predict:
+        required_frames = self.runtime._required_prediction_frames()
+        if len(self.runtime.normalized_feature_buffer) < required_frames:
             return (
-                f"Підготовка {len(self.runtime.normalized_feature_buffer)}"
-                f"/{self.runtime.min_frames_before_predict}"
+                f"Príprava {len(self.runtime.normalized_feature_buffer)}"
+                f"/{required_frames}"
             )
-        return "Очікування жесту"
+        if self.runtime.gesture_observed_frames < self.runtime._required_visible_commit_frames():
+            return "Dokončite posunok"
+        return "Čakanie na posunok"
 
     def _refresh_control_state(self) -> None:
         self.theme_value_var.set(self.THEME_LABELS[self.theme_name])
@@ -2746,7 +2906,7 @@ class TkRuntimeShell:
             self._set_soft_button_style(button, detail_name == self.runtime.panel_verbosity, tone="accent")
 
         self.tts_button.configure(
-            text="Озвучування увімкнено" if self.runtime.tts_enabled else "Озвучування вимкнено"
+            text="Hlasový výstup zapnutý" if self.runtime.tts_enabled else "Hlasový výstup vypnutý"
         )
         self._set_soft_button_style(self.tts_button, self.runtime.tts_enabled, tone="success")
         self._set_soft_button_style(self.reset_button, False, tone="accent")
@@ -2762,49 +2922,49 @@ class TkRuntimeShell:
         stable_label = (
             self.runtime._pretty_name(self.runtime.last_stable_label)
             if self.runtime.last_stable_label
-            else "Стабільний результат ще не визначено"
+            else "Stabilný výsledok zatiaľ nie je k dispozícii"
         )
         proc_fps = self._processing_fps()
         subtitle_text = self.runtime._current_subtitle_text()
 
         self.current_word_var.set(current_label)
-        self.current_conf_var.set(f"Впевненість {self.runtime.current_best_conf:.0%}")
+        self.current_conf_var.set(f"Istota {self.runtime.current_best_conf:.0%}")
         self.stable_word_var.set(stable_label)
-        self.metric_vars["hands"].set(f"{self._last_num_detected_hands} з 2 · {self._last_detected_ratio:.0%}")
+        self.metric_vars["hands"].set(f"{self._last_num_detected_hands} z 2 · {self._last_detected_ratio:.0%}")
         self.metric_vars["processing"].set(f"{proc_fps:.1f} FPS")
         self.metric_vars["latency"].set(f"{self.runtime.last_inference_ms:.1f} ms")
         self.metric_vars["profile"].set(self.PROFILE_LABELS[self.runtime.profile.name])
-        self.metric_vars["voice"].set("Увімкнено" if self.runtime.tts_enabled else "Вимкнено")
+        self.metric_vars["voice"].set("Zapnuté" if self.runtime.tts_enabled else "Vypnuté")
         self.metric_vars["camera"].set(f"{self._actual_width}x{self._actual_height} · {self._camera_backend_name}")
         self.metric_vars["device"].set(str(self.runtime.device).upper())
 
         if self._status_expired():
-            self.runtime.status_message = "Готово"
+            self.runtime.status_message = "Pripravené"
         self.status_var.set(self.runtime.status_message)
         self.header_meta_var.set(
             f"{self.MODE_LABELS[self.runtime.mode.name]} · "
             f"{self.PROFILE_LABELS[self.runtime.profile.name]} · "
-            f"{'озвучування увімкнено' if self.runtime.tts_enabled else 'озвучування вимкнено'}"
+            f"{'hlasový výstup zapnutý' if self.runtime.tts_enabled else 'hlasový výstup vypnutý'}"
         )
         self.video_meta_var.set(
             f"{self._actual_width}x{self._actual_height} · {self._camera_backend_name} · "
-            f"{self._actual_fps_reported:.0f} FPS camera"
+            f"{self._actual_fps_reported:.0f} FPS kamery"
         )
 
         if self._last_num_detected_hands > 0:
-            self.session_state_var.set("Руки в кадрі")
+            self.session_state_var.set("Ruky v zábere")
             self.session_state_chip.configure(bg=self.colors["success_soft"], fg=self.colors["success"])
         else:
-            self.session_state_var.set("Очікування жесту")
+            self.session_state_var.set("Čakanie na posunok")
             self.session_state_chip.configure(bg=self.colors["accent_soft"], fg=self.colors["accent"])
 
         if self.runtime.mode.show_subtitles:
-            self.subtitle_meta_var.set("Режим субтитрів активний")
-            self.subtitle_var.set(subtitle_text if subtitle_text else "Очікування стабільного перекладу")
+            self.subtitle_meta_var.set("Titulky sú zapnuté")
+            self.subtitle_var.set(subtitle_text if subtitle_text else "Čakanie na stabilný preklad")
             self.subtitle_label.configure(fg=self.colors["white"])
         else:
-            self.subtitle_meta_var.set("Субтитри вимкнені для поточного режиму")
-            self.subtitle_var.set("У поточному режимі працює лише голосове озвучування")
+            self.subtitle_meta_var.set("Titulky sú v tomto režime vypnuté")
+            self.subtitle_var.set("V tomto režime je aktívny iba hlasový výstup")
             self.subtitle_label.configure(fg=self.colors["subtitle_disabled"])
 
         confidence_color = (
@@ -2822,7 +2982,7 @@ class TkRuntimeShell:
                 row["conf_var"].set(f"{conf:.0%}")
                 self._paint_bar(row["bar"], conf, self.colors["accent"])
             else:
-                row["label_var"].set("Очікування")
+                row["label_var"].set("Čakanie")
                 row["conf_var"].set("0%")
                 self._paint_bar(row["bar"], 0.0, self.colors["accent"])
 
@@ -2833,9 +2993,9 @@ class TkRuntimeShell:
             self.predictions_card.grid()
             if self.runtime.panel_verbosity == "debug":
                 self.debug_var.set(
-                    f"Вікно {len(self.runtime.normalized_feature_buffer)}/{self.runtime.working_sequence_length} · "
-                    f"перший прогноз ~{self._first_prediction_latency():.2f} с · "
-                    f"без рук {self.runtime.no_hand_streak} кадрів"
+                    f"Okno {len(self.runtime.normalized_feature_buffer)}/{self.runtime.working_sequence_length} · "
+                    f"prvý výsledok ~{self._first_prediction_latency():.2f} s · "
+                    f"bez rúk {self.runtime.no_hand_streak} snímok"
                 )
                 self.debug_label.grid()
             else:
@@ -2866,7 +3026,7 @@ class TkRuntimeShell:
         if self._last_video_frame is not None:
             self._render_video_frame(self._last_video_frame)
         else:
-            self._render_placeholder("Підготовка камери")
+            self._render_placeholder("Príprava kamery")
 
     def _compose_video_stage(self, frame: np.ndarray) -> np.ndarray:
         canvas_w = max(960, self.video_canvas.winfo_width())
@@ -2899,7 +3059,7 @@ class TkRuntimeShell:
 
         overlay_items = [
             {
-                "text": "LIVE",
+                "text": "NAŽIVO",
                 "xy": (pad + 44, pad + 12),
                 "font_size": 15,
                 "fill": self._rgb("white"),
@@ -2913,7 +3073,7 @@ class TkRuntimeShell:
                 "shadow": False,
             },
         ]
-        draw_rounded_rect_bgr(stage, pad + 16, pad + 10, pad + 94, pad + 38, 10, self._bgr("success"))
+        draw_rounded_rect_bgr(stage, pad + 16, pad + 10, pad + 118, pad + 38, 10, self._bgr("success"))
         draw_rounded_rect_bgr(
             stage,
             canvas_w - 262,
@@ -2946,7 +3106,7 @@ class TkRuntimeShell:
         stage[:, :] = self._bgr("video_bg")
         items = [
             {
-                "text": "AI Powered Sign Language Translator",
+                "text": "Prekladač posunkov s umelou inteligenciou",
                 "xy": (48, 56),
                 "font_size": 24,
                 "fill": self._rgb("white"),
@@ -2973,6 +3133,14 @@ class TkRuntimeShell:
 
     def _process_next_frame(self) -> None:
         if self._closed:
+            return
+
+        loop_now = time.monotonic()
+        if loop_now < self._control_interaction_until:
+            if self._should_refresh_dashboard_in_loop(loop_now):
+                self._refresh_dashboard()
+            next_delay_ms = max(8, min(24, int((self._control_interaction_until - loop_now) * 1000)))
+            self._loop_after_id = self.root.after(next_delay_ms, self._process_next_frame)
             return
 
         loop_start = time.perf_counter()
@@ -3009,18 +3177,6 @@ class TkRuntimeShell:
             result = self._landmarker.detect_for_video(mp_image, timestamp_ms)
 
             feature_vector, num_detected_hands = self.runtime._build_feature_vector(result)
-            normalized_frame = normalize_frame(feature_vector)
-            self.runtime.normalized_feature_buffer.append(normalized_frame)
-            self.runtime.hands_buffer.append(num_detected_hands)
-            self._last_num_detected_hands = num_detected_hands
-
-            if num_detected_hands > 0:
-                self.runtime.no_hand_streak = 0
-            else:
-                self.runtime.no_hand_streak += 1
-                if self.runtime.no_hand_streak >= self.runtime.profile.no_hand_reset_frames:
-                    self.runtime._clear_runtime_state()
-                    self._last_detected_ratio = 0.0
 
             for idx, hand_landmarks in enumerate(result.hand_landmarks):
                 handedness_list = result.handedness[idx] if idx < len(result.handedness) else []
@@ -3036,9 +3192,22 @@ class TkRuntimeShell:
                     hand_landmarks=hand_landmarks,
                     handedness_label=handedness_label,
                     handedness_score=handedness_score,
+                    font_path=self.runtime.font_path,
                 )
 
-            can_predict = len(self.runtime.normalized_feature_buffer) >= self.runtime.min_frames_before_predict
+            normalized_frame = normalize_frame(feature_vector)
+            self.runtime.normalized_feature_buffer.append(normalized_frame)
+            self.runtime.hands_buffer.append(num_detected_hands)
+            self._last_num_detected_hands = num_detected_hands
+
+            if num_detected_hands > 0:
+                self.runtime.no_hand_streak = 0
+                self.runtime.gesture_observed_frames += 1
+            else:
+                if self.runtime._handle_no_hand_frame():
+                    self._last_detected_ratio = 0.0
+
+            can_predict = len(self.runtime.normalized_feature_buffer) >= self.runtime._required_prediction_frames()
             if can_predict:
                 detected_ratio = float(np.mean(np.asarray(self.runtime.hands_buffer) > 0))
                 self._last_detected_ratio = detected_ratio
@@ -3051,15 +3220,15 @@ class TkRuntimeShell:
                         self.runtime.current_best_label = best_label_id
                         self.runtime.current_best_conf = best_conf
                         self.runtime.current_top_predictions = top_predictions
-                        stable_changed = self.runtime._update_stable_decision(best_label_id, best_conf)
-                        if stable_changed:
+                        commit_ready = self.runtime._update_stable_decision(best_label_id, best_conf)
+                        if commit_ready:
                             self.runtime._commit_stable_label()
 
             loop_now = time.monotonic()
             if self._should_render_video_in_loop(loop_now):
                 self._render_video_frame(frame)
         else:
-            self.runtime._set_status("Немає нового кадру з камери", seconds=1.0)
+            self.runtime._set_status("Žiadna nová snímka z kamery", seconds=1.0)
 
         loop_end = time.perf_counter()
         self.runtime.loop_times_ms.append((loop_end - loop_start) * 1000.0)
@@ -3094,12 +3263,15 @@ class TkRuntimeShell:
         if self._closed:
             return
         self._closed = True
-        if self._loop_after_id is not None:
+        for after_id_name in ("_control_refresh_after_id", "_control_refresh_tail_after_id", "_loop_after_id"):
+            after_id = getattr(self, after_id_name, None)
+            if after_id is None:
+                continue
             try:
-                self.root.after_cancel(self._loop_after_id)
+                self.root.after_cancel(after_id)
             except Exception:
                 pass
-            self._loop_after_id = None
+            setattr(self, after_id_name, None)
         self._release_runtime()
         self.root.destroy()
 
@@ -3109,7 +3281,7 @@ class TkRuntimeShell:
             self._initialize_runtime()
         except Exception as exc:
             try:
-                messagebox.showerror("Startup error", str(exc), parent=self.root)
+                messagebox.showerror("Chyba pri spustení", str(exc), parent=self.root)
             except Exception:
                 pass
             self._release_runtime()
@@ -3123,22 +3295,22 @@ class TkRuntimeShell:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Unified realtime sign runtime with 3 user modes."
+        description="Prekladač posunkov v reálnom čase s tromi režimami."
     )
-    parser.add_argument("--checkpoint", default="", help="Path to best_model.pt")
-    parser.add_argument("--model-path", default="", help="Path to hand_landmarker.task")
-    parser.add_argument("--font-path", default="", help="Path to .ttf font for Ukrainian text")
+    parser.add_argument("--checkpoint", default="", help="Cesta k súboru best_model.pt")
+    parser.add_argument("--model-path", default="", help="Cesta k súboru hand_landmarker.task")
+    parser.add_argument("--font-path", default="", help="Cesta k písmu .ttf so slovenskou diakritikou")
 
     parser.add_argument("--camera-index", type=int, default=0)
     parser.add_argument("--camera-width", type=int, default=1280)
     parser.add_argument("--camera-height", type=int, default=720)
     parser.add_argument("--camera-fps", type=float, default=30.0)
-    parser.add_argument("--camera-fourcc", default="MJPG", help="Example: MJPG")
+    parser.add_argument("--camera-fourcc", default="MJPG", help="Príklad: MJPG")
     parser.add_argument(
         "--camera-backend",
         choices=["auto", "any", "msmf", "dshow"],
         default="auto",
-        help="Camera backend selection on Windows",
+        help="Výber rozhrania kamery v systéme Windows",
     )
 
     parser.add_argument("--display-width", type=int, default=1920)
@@ -3161,7 +3333,7 @@ def parse_args() -> argparse.Namespace:
     tts_group.add_argument("--disable-tts", dest="enable_tts", action="store_false")
 
     parser.add_argument("--tts-cooldown", type=float, default=1.5)
-    parser.add_argument("--tts-voice", default="uk-UA-PolinaNeural")
+    parser.add_argument("--tts-voice", default="sk-SK-ViktoriaNeural")
     parser.add_argument("--tts-rate", default="-10%")
     parser.add_argument("--tts-volume", default="+0%")
     parser.add_argument("--tts-pitch", default="+0Hz")
@@ -3170,6 +3342,10 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
+    # Keep Slovak diagnostics readable when Windows redirects output to an IDE or pipe.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     args = parse_args()
 
     checkpoint_path = resolve_checkpoint_path(args.checkpoint)
